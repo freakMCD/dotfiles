@@ -11,33 +11,47 @@ let
     ];
 
     text = ''
-      locked="$(
-        nix eval --raw \
-          '${config.home.homeDirectory}/nix#nixosConfigurations.nixos.config.programs.hyprland.package.version'
-      )"
+      system_flake='${config.home.homeDirectory}/nix#nixosConfigurations.nixos'
+      unstable_flake='github:NixOS/nixpkgs/nixos-unstable'
 
-      available="$(
-        nix eval --raw \
-          github:NixOS/nixpkgs/nixos-unstable#hyprland.version
-      )"
+      check_update() {
+        local package="$1"
+        local label="$2"
+        local locked_attr="$3"
+        local locked available state_dir state_file
 
-      printf 'Locked: %s\nAvailable: %s\n' "$locked" "$available"
+        locked="$(nix eval --raw "$system_flake.$locked_attr")" || return 1
+        available="$(nix eval --raw "$unstable_flake#$package.version")" || return 1
 
-      [[ "$locked" == "$available" ]] && exit 0
+        printf '%s\n  Locked: %s\n  Available: %s\n' \
+          "$label" "$locked" "$available"
 
-      state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-update-check"
-      state_file="$state_dir/notified-version"
+        if [[ "$locked" == "$available" ]]; then
+          return 0
+        fi
 
-      mkdir -p "$state_dir"
+        state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/$package-update-check"
+        state_file="$state_dir/notified-version"
+        mkdir -p "$state_dir" || return 1
 
-      if [[ ! -f "$state_file" ]] ||
-         [[ "$(<"$state_file")" != "$available" ]]; then
-        notify-send \
-          "Hyprland update available" \
-          "$locked → $available is now in nixos-unstable"
+        if [[ ! -f "$state_file" ]] ||
+           [[ "$(<"$state_file")" != "$available" ]]; then
+          notify-send \
+            "$label update available" \
+            "$locked → $available is now in nixos-unstable" || return 1
 
-        printf '%s\n' "$available" > "$state_file"
-      fi
+          printf '%s\n' "$available" > "$state_file"
+        fi
+      }
+
+      status=0
+
+      check_update hyprland Hyprland config.programs.hyprland.package.version ||
+        status=1
+      check_update nchat nchat pkgs.nchat.version ||
+        status=1
+
+      exit "$status"
     '';
   };
 in

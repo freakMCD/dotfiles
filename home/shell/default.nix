@@ -55,9 +55,12 @@
       end
 
       function fe
-          set -l files (fzf --delimiter / --with-nth 4.. --query="$argv" --multi --select-1 --exit-0 | string split0)
-          if test -n "$files"
-            eval $EDITOR $files
+          set -l files (fzf --delimiter / --with-nth 4.. \
+              --query="$argv" --multi --select-1 --exit-0 --print0 \
+              | string split0)
+
+          if set -q files[1]
+              command $EDITOR -- $files
           end
       end
 

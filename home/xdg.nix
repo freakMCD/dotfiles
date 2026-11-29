@@ -3,8 +3,22 @@ let
   dotfiles = config.lib.file.mkOutOfStoreSymlink "${config.dotfiles}";
 in
 {
+home.packages = [ pkgs.file-roller ];
+
 xdg = {
   enable = true;
+  mimeApps = {
+    enable = true;
+    defaultApplicationPackages = with pkgs; [
+      gthumb
+      yazi
+      config.programs.mpv.package
+      file-roller
+      zathura
+      firefox
+    ];
+  };
+
   configFile =
   {
     "nvim".source = "${dotfiles}/nvim";

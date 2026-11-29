@@ -1,8 +1,5 @@
 { config, pkgs, ... }:
 
-let
-  ethtool = pkgs.ethtool;
-in
 {
   services.resolved = {
     enable = true;
@@ -20,10 +17,7 @@ in
   };
 
   networking.nameservers = [ "127.0.0.1" "::1" ];
-
-  # Enable NetworkManager
   networking.networkmanager.enable = true;
-  networking.networkmanager.dns = "systemd-resolved";
 
   # Disable dhcpcd entirely
   networking.useDHCP = false;

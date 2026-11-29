@@ -12,12 +12,12 @@ let
     "--exclude=.auxfiles/**"
     "--exclude=screenshots/**"
     "--log-level INFO"
-    "--size-only"
   ];
 in
 {
 home.packages = with pkgs; [
     (writeShellScriptBin "syncfiles" ''
+      set -e
       cd "$HOME"
 
       echo "Starting sync to drive..."
