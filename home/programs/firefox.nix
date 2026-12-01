@@ -29,11 +29,15 @@ in
           NewTabPage = false;
           OfferToSaveLogins = false;
           PasswordManagerEnabled = false;
-          PictureInPicture = false;
+          PictureInPicture = {
+            Enabled = false;
+            Locked = true;
+          };
           SearchSuggestEnabled = false;
           StartDownloadsInTempDirectory = true;
           PromptForDownloadLocation = true;
-          WebsiteFilter = { Block = [ "*://*.youtube.com/*" ]; };
+          WebsiteFilter = { Block = [ "*://*.youtube.com/*" "*://web.whatsapp.com/*" "*://my.nextdns.io/*" ]; };
+
 
           Preferences = lockedPrefs {
             "browser.quitShortcut.disabled" = true;
@@ -205,7 +209,6 @@ in
                 "easylist"
                 ## ----- Privacy -----
                 "easyprivacy"
-                "LegitimateURLShortener"
                 "adguard-spyware-url"
                 "block-lan"
                 ## ----- Malware -----

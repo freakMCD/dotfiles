@@ -6,6 +6,7 @@
     ./fzf.nix
     ./mpv.nix
     ./wlogout.nix
+    ./nchat-config.nix
   ];
 
   programs = {

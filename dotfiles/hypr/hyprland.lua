@@ -24,6 +24,7 @@ hl.env("LD_LIBRARY_PATH", "/etc/sane-libs")
 -- Autostart
 hl.on("hyprland.start", function()
     hl.exec_cmd("hypridle")
+    hl.exec_cmd("foot --app-id=nchat nchat", { workspace = "special:nchat silent" })
     hl.exec_cmd(helpers .. "/network-notify")
 end)
 
@@ -42,7 +43,16 @@ end
 -- Window Actions
 hl.bind(mod .. " + f", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
 hl.bind(mod .. " + Space", hl.dsp.window.float({ action = "toggle" }))
-hl.bind(smod .. " + c", hl.dsp.window.close())
+hl.bind(smod .. " + c", function()
+    local window = hl.get_active_window()
+    if not window then return end
+
+    if window.class == "nchat" then
+        hl.dispatch(hl.dsp.workspace.toggle_special("nchat"))
+    else
+        hl.dispatch(hl.dsp.window.close())
+    end
+end)
 hl.bind(mod .. " + U", hl.dsp.window.move({ out_of_group = true }))
 hl.bind(mod .. " + mouse:272", hl.dsp.window.drag())
 hl.bind(mod .. " + mouse:273", hl.dsp.window.resize())
@@ -74,6 +84,7 @@ bind_cmd(mod .. " + r", "fuzzel")
 -- Special workspaces
 hl.bind(mod .. " + e", hl.dsp.workspace.toggle_special("email"))
 hl.bind(mod .. " + o", hl.dsp.workspace.toggle_special("openfile"))
+hl.bind(mod .. " + n", hl.dsp.workspace.toggle_special("nchat"))
 
 -- Window rules
 hl.window_rule({
@@ -110,6 +121,12 @@ hl.workspace_rule({
     workspace = "special:openfile",
     gaps_in = 0,
     gaps_out = 350,
+})
+
+hl.workspace_rule({
+    workspace = "special:nchat",
+    gaps_in = 0,
+    gaps_out = 100,
 })
 
 local workspace_commands = {
