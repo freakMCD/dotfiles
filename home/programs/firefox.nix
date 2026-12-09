@@ -36,8 +36,6 @@ in
           SearchSuggestEnabled = false;
           StartDownloadsInTempDirectory = true;
           PromptForDownloadLocation = true;
-          WebsiteFilter = { Block = [ "*://*.youtube.com/*" "*://web.whatsapp.com/*" "*://my.nextdns.io/*" ]; };
-
 
           Preferences = lockedPrefs {
             "browser.quitShortcut.disabled" = true;
@@ -49,8 +47,10 @@ in
             "browser.urlbar.suggest.engines" = false;
             "browser.urlbar.suggest.history" = false;
             "browser.uidensity" = 1;
+            "dom.serviceWorkers.enabled" = false;
             "general.smoothScroll" = false;
             "media.autoplay.default" = 5;
+            "network.dnsCacheExpiration" = 0;
             "network.trr.mode" = 5;
             "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
             "ui.key.menuAccessKeyFocuses" = false;

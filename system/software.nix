@@ -6,7 +6,7 @@ nixpkgs.config.allowUnfreePredicate = pkg:
     builtins.elem (lib.getName pkg) [ "hplip" "geogebra" "unrar"];
 environment.systemPackages = with pkgs; [
 # System
-  home-manager yadm pass gcc losslesscut nchat
+  home-manager yadm pass gcc losslesscut
 # Terminal
   curl ethtool fd p7zip rclone unrar ripgrep
 # Desktop

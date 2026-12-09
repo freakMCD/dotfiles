@@ -4,6 +4,7 @@
   services.resolved = {
     enable = true;
     settings.Resolve = {
+      Cache = "no";
       Domains = [ "~." ];
       DNSOverTLS = true;
       FallbackDNS = [];
