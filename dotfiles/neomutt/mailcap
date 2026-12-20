@@ -1,3 +1,4 @@
-text/html; firefox %s; nametemplate=%s.html
+text/html; firefox %s & sleep 2; nametemplate=%s.html
+text/html; w3m -I %{charset} -T text/html -dump -cols 100; copiousoutput
 text/plain; nvim %s; needsterminal
 application/pdf; zathura %s

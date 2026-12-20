@@ -95,6 +95,7 @@
       enable = true;
       options = {
         adjust-open = "width";
+        guioptions = "";
         scroll-step = 35;
         scroll-page-aware = true;
         scroll-full-overlap = 0.12;
@@ -108,6 +109,8 @@
         recolor-keephue = true;
         recolor-lightcolor = "#aaa181";
         recolor-darkcolor = "#12110f";
+        # Keep embedded images in their original colors
+        recolor-reverse-video = true;
 
         default-bg = "#aaa181";
         default-fg = "#12110f";
@@ -115,6 +118,33 @@
         render-loading = true;
         render-loading-bg = "#aaa181";
         render-loading-fg = "#12110f";
+
+        # Status bar: quiet, with progress
+        statusbar-bg = "#9c9375";
+        statusbar-fg = "#12110f";
+        statusbar-page-percent = true;
+        statusbar-basename = true;
+
+        # Search and command line
+        inputbar-bg = "#9c9375";
+        inputbar-fg = "#12110f";
+        completion-bg = "#9c9375";
+        completion-fg = "#12110f";
+        completion-highlight-bg = "#5a3a22";
+        completion-highlight-fg = "#e6dcbc";
+        notification-bg = "#9c9375";
+        notification-fg = "#12110f";
+
+        # Table of contents (Tab)
+        index-bg = "#aaa181";
+        index-fg = "#12110f";
+        index-active-bg = "#5a3a22";
+        index-active-fg = "#e6dcbc";
+
+        # Search matches
+        highlight-color = "#c98a2b";
+        highlight-active-color = "#a8481f";
+
       };
     };
     fuzzel = {

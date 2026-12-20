@@ -6,17 +6,17 @@ nixpkgs.config.allowUnfreePredicate = pkg:
     builtins.elem (lib.getName pkg) [ "hplip" "geogebra" "unrar"];
 environment.systemPackages = with pkgs; [
 # System
-  home-manager yadm pass gcc losslesscut
+  home-manager yadm pass gcc losslesscut openssl
 # Terminal
   curl ethtool fd p7zip rclone unrar ripgrep
 # Desktop
-  grimblast hypridle kitty libnotify wl-clipboard
+  grimblast kitty libnotify wl-clipboard playerctl
 # Documents
   xournalpp pdfarranger naps2 ghostscript
 # Writing
   neovim tree-sitter texlab ruff lua-language-server
 # Email
-  neomutt
+  neomutt w3m urlscan
 # Images
   gthumb
 # Mathematics
@@ -49,6 +49,10 @@ programs = {
   hyprland = {
     enable = true;
     withUWSM = true;
+    # Remove once xdph > 1.5.0
+    portalPackage = pkgs.xdg-desktop-portal-hyprland.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ [ ./xdph-frame-retry.patch ];
+    });
   };
 
   fish.enable = true;
@@ -178,7 +182,7 @@ systemd.services.ethernet-renegotiate =
             notify \
               "Connected" \
               "at $speed Mbps" \
-              300000 || true
+              120000 || true
 
             reconnecting=false
             notification_id=0
@@ -209,5 +213,16 @@ systemd.services.ethernet-renegotiate =
     openFirewall = true;
   };
 
+  services.hypridle.enable = true;
   services.tailscale.enable = true;
+
+  services.minidlna = {
+    enable = true;
+    openFirewall = true;
+    settings = {
+      friendly_name = "PC";
+      media_dir = [ "V,/srv/videos" ];
+      inotify = "yes";   # new files show up automatically
+    };
+  };
 }

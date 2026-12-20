@@ -4,8 +4,6 @@
     ./commands.nix
   ];
 
-  home.packages = [ pkgs.mpc ];
-
   programs.bash = {
     enable = true;
     initExtra = '' source ~/.local/share/linuxfedora '';

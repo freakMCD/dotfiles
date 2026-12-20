@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""Run today's session from the Training calendar.
+
+Set lines in the event (3x15s, 3x4) are timed. Then the videos named after the
+event title are played: "Parkour + Flow 3" -> parkour.mp4, flow-3.mp4
+
+  workout            today's session (needs the calendar's iCal address in pass)
+  workout -c         only time the sets in the clipboard
+  workout FILE       only time the sets in a file ("-" for stdin)
+  add -l             print the plan instead of running it
+
+Keys: space = pause / done   n = skip   b = back   q = quit   f = fullscreen
+"""
+import array
+import datetime as dt
+import html
+import json
+import math
+import os
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import wave
+from pathlib import Path
+
+PASS_ENTRY = "calendar/training-ics"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "workout.ics"
+VIDEOS = Path.home() / "MediaHub/Workout"
+READY = 10         # seconds to get in position before the first set
+DEFAULT_REST = (60, 60)
+
+
+# ---------- reading the workout text ----------
+
+def words(text):
+    """'Pike push-ups' -> {'pike', 'push-up'}"""
+    out = set()
+    for w in re.findall(r"[a-z][a-z-]*", text.lower()):
+        if w.endswith("shes"):
+            w = w[:-2]
+        elif w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        out.add(w)
+    return out
+
+
+def parse_rest(line):
+    """'45-60 s between sets, 60 s after pike push-ups' -> rules"""
+    rules = []
+    pattern = r"(\d+)(?:\s*[-–]\s*(\d+))?\s*s\w*\s+(between|after)\s+([^,.;]+)"
+    for low, high, kind, target in re.findall(pattern, line, re.I):
+        target = words(target) - {"the", "all"}
+        general = bool(target & {"set", "other", "exercise"})
+        rules.append((None if general else target, kind.lower(),
+                      (int(low), int(high or low))))
+    return rules
+
+
+def rest_for(name, last_set, rules):
+    default = DEFAULT_REST
+    for target, kind, secs in rules:
+        if target is None:
+            default = secs
+        elif target <= words(name) and (kind == "after" or not last_set):
+            return secs
+    return default
+
+
+def parse(text):
+    """Return steps: dicts with kind = hold | reps | rest."""
+    text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", text)))
+    items, rules = [], []
+    for line in map(str.strip, text.splitlines()):
+        if not line or line.endswith(":"):
+            continue
+        if line.lower().startswith("rest:"):
+            rules = parse_rest(line)
+            continue
+        m = re.match(r"(.+?)\s+(\d+)\s*[x×]\s*(\d+)\s*(s\w*)?$", line, re.I)
+        if m:
+            items.append((m[1], int(m[2]), int(m[3]), bool(m[4])))
+
+    steps = []
+    for i, (name, sets, amount, timed) in enumerate(items):
+        for n in range(1, sets + 1):
+            step = {"name": name, "n": n, "sets": sets}
+            step |= {"kind": "hold", "secs": amount} if timed else \
+                {"kind": "reps", "reps": amount}
+            steps.append(step)
+            last = n == sets
+            if not last or i + 1 < len(items):
+                low, high = rest_for(name, last, rules)
+                steps.append({"kind": "rest", "name": "Rest", "secs": high, "low": low})
+    if steps:
+        steps.insert(0, {"kind": "rest", "name": "Get ready", "secs": READY, "low": READY})
+    return steps
+
+
+# ---------- today's event ----------
+
+def fetch_ics():
+    try:
+        url = subprocess.run(["pass", "show", PASS_ENTRY], capture_output=True,
+                             text=True, check=True).stdout.split()[0]
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        if CACHE.exists():
+            return CACHE.read_text()
+        sys.exit(f"No calendar address in pass. Run: pass insert {PASS_ENTRY}\n"
+                 "Or copy the event text and run: workout -c")
+    url = re.sub(r"^webcal://", "https://", url)
+    if not re.match(r"https://.+\.ics$", url):
+        sys.exit(f"The first line of {PASS_ENTRY} is not an iCal address.\n"
+                 "It should start with https:// and end in /basic.ics\n"
+                 f"Fix it with: pass edit {PASS_ENTRY}")
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = r.read().decode()
+        if "BEGIN:VCALENDAR" not in data:
+            raise ValueError("the answer was not a calendar")
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(data)
+        CACHE.chmod(0o600)
+        return data
+    except (OSError, ValueError) as e:
+        if CACHE.exists():
+            return CACHE.read_text()
+        hint = ""
+        if getattr(e, "code", None) in (403, 404):
+            hint = ("\nGoogle refused that address. Copy the *Secret* address in iCal "
+                    "format,\nnot the public one, then: pass edit " + PASS_ENTRY)
+        sys.exit(f"Can't download the calendar: {e}{hint}")
+
+
+def events_on(ics, day):
+    """Yield (start, title, description) of the timed events on a day."""
+    ics = re.sub(r"\r?\n[ \t]", "", ics)
+    for body in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", ics, re.S):
+        f = {}
+        for line in body.splitlines():
+            m = re.match(r"(DTSTART|SUMMARY|DESCRIPTION)[^:]*:(.*)", line)
+            if m:
+                f[m[1]] = re.sub(r"\\(.)", lambda e: "\n" if e[1] in "nN" else e[1], m[2])
+        m = re.match(r"(\d{8}T\d{6})(Z?)", f.get("DTSTART", ""))
+        if not m:
+            continue
+        start = dt.datetime.strptime(m[1], "%Y%m%dT%H%M%S")
+        if m[2]:
+            start = start.replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
+        if start.date() == day:
+            yield start, f.get("SUMMARY", "Workout"), f.get("DESCRIPTION", "")
+
+
+def todays_workout():
+    now = dt.datetime.now()
+    found = list(events_on(fetch_ics(), now.date()))
+    if not found:
+        sys.exit("Nothing timed in the Training calendar today.")
+    _, title, text = min(found, key=lambda e: abs(e[0] - now))
+    return title, text
+
+
+def find_videos(title):
+    """'Tendon 1 + Flow 2' -> ([flow-2.mp4], [names with no video])"""
+    files = {f.stem.lower(): f for f in sorted(VIDEOS.glob("*"))
+             if f.suffix.lower() in (".mp4", ".mkv", ".webm")}
+    found, missing = [], []
+    for part in re.sub(r"^deload\s+", "", title, flags=re.I).split("+"):
+        name = "-".join(part.lower().split())
+        if name in files:
+            found.append(files[name])
+        elif not name.startswith("tendon"):
+            missing.append(name)
+    return found, missing
+
+
+# ---------- sound ----------
+
+class Sound:
+    TONES = {                       # (frequency Hz, seconds)
+        "tick": [(660, .09)],
+        "ok": [(520, .12)],
+        "go": [(1050, .45)],
+        "stop": [(780, .16), (520, .35)],
+        "end": [(660, .15), (880, .15), (1050, .5)],
+    }
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.player = shutil.which("pw-play") or shutil.which("paplay")
+        rate = 48000
+        for name, notes in self.TONES.items():
+            data = array.array("h", [0] * 2400)
+            for freq, secs in notes:
+                n = int(rate * secs)
+                for i in range(n):
+                    fade = min(1, i / 240, (n - i) / 1200)
+                    data.append(int(20000 * fade * math.sin(2 * math.pi * freq * i / rate)))
+            with wave.open(f"{self.folder}/{name}.wav", "wb") as w:
+                w.setparams((1, 2, rate, 0, "NONE", ""))
+                w.writeframes(data.tobytes())
+
+    def play(self, name):
+        if self.player:
+            subprocess.Popen([self.player, f"{self.folder}/{name}.wav"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+
+
+# ---------- screen: text and shapes drawn by mpv ----------
+
+FONT = "Roboto"
+BACK, TRACK = "090505", "282828"
+TEXT, SOFT, DIM = "fbf1c7", "bdae93", "7c6f64"
+COLOR = {"hold": "b8bb26", "rest": "fabd2f", "reps": "83a598"}
+RING = 235                      # radius; the screen is always 1080 units high
+
+
+def clock(secs):
+    secs = max(0, math.ceil(secs))
+    return str(secs) if secs < 100 else f"{secs // 60}:{secs % 60:02}"
+
+
+def amount(step):
+    return f"{step['reps']} reps" if step["kind"] == "reps" else f"{clock(step['secs'])} s"
+
+
+def describe(step):
+    sets = f"  {step['n']}/{step['sets']}" if "n" in step else ""
+    return f"{step['name']}{sets}  {amount(step)}"
+
+
+def ink(color):
+    return rf"\bord0\shad0\1c&H{color[4:]}{color[2:4]}{color[:2]}&"
+
+
+def text(x, y, size, color, content, bold=False):
+    content = re.sub(r"[{}\\]", "", content)
+    return (rf"{{\an5\pos({x:.0f},{y:.0f})\fn{FONT}\fs{size:.0f}\b{int(bold)}"
+            rf"{ink(color)}}}{content}")
+
+
+def shape(color, points):
+    path = " ".join(f"{x * 8:.0f} {y * 8:.0f}" for x, y in points[1:])
+    x, y = points[0]
+    return (rf"{{\an7\pos(0,0){ink(color)}\p4}}m {x * 8:.0f} {y * 8:.0f} l {path}{{\p0}}")
+
+
+def circle(x, y, r):
+    return [(x + r * math.cos(a / 24 * math.pi), y + r * math.sin(a / 24 * math.pi))
+            for a in range(48)]
+
+
+def ring(color, x, y, part, thick=16):
+    """Ring clockwise from the top; part goes from 0 to 1."""
+    if part <= 0:
+        return []
+    n = max(2, round(180 * part))
+    turn = [2 * math.pi * part * k / n - math.pi / 2 for k in range(n + 1)]
+    outer = [(x + RING * math.cos(a), y + RING * math.sin(a)) for a in turn]
+    r = RING - thick
+    inner = [(x + r * math.cos(a), y + r * math.sin(a)) for a in reversed(turn)]
+    r = RING - thick / 2
+    ends = [shape(color, circle(x + r * math.cos(a), y + r * math.sin(a), thick / 2))
+            for a in (turn[0], turn[-1])]
+    return [shape(color, outer + inner)] + ends
+
+
+def picture(title, steps, i, left, paused, width):
+    step = steps[i]
+    kind = step["kind"]
+    color = SOFT if paused else COLOR[kind]
+    upcoming = next((s for s in steps[i + 1:] if s["kind"] != "rest"), None)
+    x, y = width / 2, 555
+
+    def fit(size, content):
+        return min(size, width * .92 / (.52 * len(content)))
+
+    out = [shape(BACK, [(0, 0), (width, 0), (width, 1080), (0, 1080)]),
+           text(x, 60, 30, DIM, title),
+           text(x, 165, fit(92, step["name"]), TEXT, step["name"], True)]
+    if "n" in step:
+        for k in range(step["sets"]):
+            dot = COLOR[kind] if k < step["n"] else TRACK
+            out.append(shape(dot, circle(x + (k - (step["sets"] - 1) / 2) * 38, 245, 9)))
+
+    rested = kind == "rest" and step["low"] < step["secs"] and \
+        step["secs"] - left >= step["low"]
+    out += ring(TRACK, x, y, 1)
+    if kind == "reps":
+        out += ring(color, x, y, 1)
+        figure, note = str(step["reps"]), "reps"
+    else:
+        out += ring(color, x, y, left / step["secs"])
+        figure, note = clock(left), "seconds"
+    if paused:
+        note = "paused"
+    elif rested:
+        note = "n to start"
+    out += [text(x, y - 15, 230, TEXT, figure, True), text(x, y + 115, 34, color, note)]
+
+    if upcoming:
+        bright = kind == "rest"
+        detail = f"set {upcoming['n']} of {upcoming['sets']}   ·   {amount(upcoming)}"
+        out += [text(x, 852, 32, DIM, "Next"),
+                text(x, 912, fit(72, upcoming["name"]), TEXT if bright else SOFT,
+                     upcoming["name"], bright),
+                text(x, 968, 36, COLOR[upcoming["kind"]] if bright else DIM, detail)]
+    else:
+        out.append(text(x, 912, 48, SOFT, "Last set"))
+    space = "done" if kind == "reps" else "resume" if paused else "pause"
+    out.append(text(x, 1040, 27, DIM, f"space {space}      n skip      b back      q quit"))
+    return "\n".join(out)
+
+
+FRAME = .1      # seconds between redraws
+DRAW = 7        # marks mpv's answers to drawing commands
+
+
+class Player:
+    """An mpv window controlled over its JSON socket."""
+
+    def __init__(self, folder):
+        path = f"{folder}/mpv"
+        self.process = subprocess.Popen(
+            ["mpv", "--idle=yes", "--force-window=immediate", "--fullscreen", "--no-osc",
+             "--osd-level=0", "--no-terminal", "--title=Workout",
+             f"--input-ipc-server={path}"], stdin=subprocess.DEVNULL)
+        self.sock = socket.socket(socket.AF_UNIX)
+        for _ in range(100):
+            try:
+                self.sock.connect(path)
+                break
+            except OSError:
+                time.sleep(.05)
+        else:
+            self.process.kill()
+            sys.exit("mpv did not start.")
+        self.buffer = b""
+        self.width = 1920
+        self.shown = None
+        self.busy = False
+        self.next = 0
+        self.send("observe_property", 1, "osd-dimensions")
+        for name in ("SPACE", "n", "b"):
+            self.send("keybind", name, f"script-message key {name}")
+
+    def send(self, *command, **named):
+        message = {"command": named or list(command),
+                   "request_id": DRAW if named else 0}
+        try:
+            self.sock.sendall(json.dumps(message).encode() + b"\n")
+        except OSError:
+            pass                                    # closed: key() reports it
+
+    def draw(self, data):
+        # mpv only reads the keyboard between redraws, so leave it time
+        now = time.monotonic()
+        if not self.busy and now >= self.next and (data, self.width) != self.shown:
+            self.busy = True
+            self.next = now + FRAME
+            self.shown = data, self.width
+            self.send(name="osd-overlay", id=1, format="ass-events", data=data,
+                      res_x=round(self.width), res_y=1080)
+
+    def key(self, timeout):
+        """Next key pressed, "" if none, "q" once the window is closed."""
+        if b"\n" not in self.buffer:
+            if not select.select([self.sock], [], [], timeout)[0]:
+                return ""
+            try:
+                data = self.sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                return "q"
+            self.buffer += data
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            event = json.loads(line)
+            if event.get("event") == "client-message" and event["args"][0] == "key":
+                return event["args"][1]
+            if event.get("request_id") == DRAW:
+                self.busy = False
+            size = event.get("data")
+            if event.get("event") == "property-change" and size and size.get("h"):
+                self.width = 1080 * size["w"] / size["h"]
+        return ""
+
+    def play(self, videos):
+        """Hand the window over to the videos."""
+        self.send(name="osd-overlay", id=1, format="none", data="")
+        for name, action in (("SPACE", "cycle pause"), ("n", "playlist-next"),
+                             ("b", "playlist-prev")):
+            self.send("keybind", name, action)
+        self.send("set_property", "osd-level", 1)
+        self.send("set_property", "osc", True)
+        for f in videos:
+            self.send("loadfile", str(f), "append-play")
+        self.send("set_property", "idle", "no")
+
+
+# ---------- running ----------
+
+def run_step(title, steps, i, sound, player):
+    """Run one step; return how far to move, or None to quit."""
+    step = steps[i]
+    kind = step["kind"]
+    left = float(step.get("secs", 0))
+    paused = False
+    if kind != "rest":
+        sound.play("go")
+    beeped = left
+    last = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if kind != "reps" and not paused:
+            left -= now - last
+            shown = math.ceil(left)
+            if shown < beeped:
+                beeped = shown
+                if 1 <= shown <= 3:
+                    sound.play("tick")
+                elif kind == "rest" and shown and step["secs"] - shown == step["low"]:
+                    sound.play("ok")
+            if left <= 0:
+                if kind == "hold" and i + 1 < len(steps):
+                    sound.play("stop")
+                return 1
+        last = now
+        player.draw(picture(title, steps, i, left, paused, player.width))
+        k = player.key(.03)
+        if k == "q":
+            return None
+        if k == "n" or (k == "SPACE" and kind == "reps"):
+            return 1
+        if k == "b":
+            return -1
+        if k == "SPACE":
+            paused = not paused
+
+
+def run(title, steps, videos):
+    # hold a systemd idle lock so the screen doesn't turn off mid-set
+    guard = None
+    if shutil.which("systemd-inhibit"):
+        guard = subprocess.Popen(
+            ["systemd-inhibit", "--what=idle", "--who=workout", "--why=Workout timer",
+             "sleep", "infinity"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    with tempfile.TemporaryDirectory() as folder:
+        sound = Sound(folder)
+        player = None
+        try:
+            player = Player(folder)
+            i = 0
+            while i < len(steps):
+                move = run_step(title, steps, i, sound, player)
+                if move is None:
+                    return
+                i = max(0, i + move)
+            sound.play("end")
+            time.sleep(1)
+            if videos:
+                player.play(videos)
+                player.process.wait()
+        finally:
+            if player and player.process.poll() is None:
+                player.process.terminate()
+                player.process.wait()
+            if guard:
+                os.killpg(guard.pid, 15)
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return
+    listing = "-l" in args
+    args = [a for a in args if a != "-l"]
+    title, videos, missing = "Workout", [], []
+    if not args:
+        title, text = todays_workout()
+        videos, missing = find_videos(title)
+    elif args[0] == "-c":
+        text = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+    elif args[0] == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(args[0]).expanduser().read_text()
+    steps = parse(text)
+    if not steps and not videos:
+        sys.exit(f"{title}: no sets to time and no video.")
+    if listing:
+        print(title)
+        for step in steps:
+            print("  " + describe(step))
+        for f in videos:
+            print(f"  Video: {f.name}")
+    if missing:
+        print(f"No video called {' or '.join(missing)} in {VIDEOS}")
+    if listing:
+        return
+    if steps:
+        run(title, steps, videos)
+    else:
+        os.execvp("mpv", ["mpv", "--fullscreen", "--", *map(str, videos)])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            if not sys.stdin.isatty() and shutil.which("notify-send"):
+                subprocess.run(["notify-send", "Workout", e.code])
+            sys.exit(1)
+        raise

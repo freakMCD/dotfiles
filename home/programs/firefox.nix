@@ -5,6 +5,10 @@ let
       Value = value;
       Status = "locked";
     }) prefs;
+  noDiskCache = {
+    "browser.cache.disk.enable" = false;
+    "dom.serviceWorkers.enabled" = false;
+  };
 in
 {
     programs.firefox = {
@@ -17,11 +21,19 @@ in
                 "https://addons.mozilla.org/en-US/firefox/downloads/latest/ublock-origin/latest.xpi";
               installation_mode = "force_installed";
             };
+            "@unhookng" = {
+              install_url =
+                "https://addons.mozilla.org/firefox/downloads/latest/unhook-ng/latest.xpi";
+              installation_mode = "force_installed";
+              default_area = "menupanel";
+            };
           };
           BlockAboutAddons = true;
           BlockAboutConfig = true;
           DisableFirefoxAccounts = true;
           DisableFirefoxStudies = true;
+          DisablePrivateBrowsing = true;
+          DisableSafeMode = true;
           DisableTelemetry = true;
           DontCheckDefaultBrowser = true;
           GenerativeAI.Enabled = false;
@@ -36,18 +48,17 @@ in
           SearchSuggestEnabled = false;
           StartDownloadsInTempDirectory = true;
           PromptForDownloadLocation = true;
+#          WebsiteFilter.Block = [ "*://*.nextdns.io/*" ];
 
           Preferences = lockedPrefs {
             "browser.quitShortcut.disabled" = true;
             "accessibility.browsewithcaret_shortcut.enabled" = false;
             "browser.aboutConfig.showWarning" = false;
-            "browser.cache.disk.enable" = false;
             "browser.sessionstore.resume_from_crash" = false;
             "browser.tabs.groups.enabled" = false;
             "browser.urlbar.suggest.engines" = false;
             "browser.urlbar.suggest.history" = false;
             "browser.uidensity" = 1;
-            "dom.serviceWorkers.enabled" = false;
             "general.smoothScroll" = false;
             "media.autoplay.default" = 5;
             "network.dnsCacheExpiration" = 0;
@@ -59,17 +70,6 @@ in
 
           "3rdparty".Extensions."uBlock0@raymondhill.net" = {
             toOverwrite = {
-              filters = [
-                "! Hide the WhatsApp navigation sidebar"
-                ''web.whatsapp.com##header:has([data-testid="navbar-primary-section"])''
-
-                "! Remove its reserved width"
-                ''web.whatsapp.com##:root:style(--navbar-width: 0px !important;)''
-
-                "! Remove leftover separators"
-                ''web.whatsapp.com##[data-testid="drawer-left"],[data-testid="drawer-middle"]:style(border-inline-start-width: 0 !important;)''
-              ];
-
               # Reuse your complete existing list selection.
               filterLists =
                 config.programs.firefox.profiles.default.extensions.settings
@@ -84,12 +84,24 @@ in
           };
       };
 
-
+      profiles.ninja = {
+        id = 1;
+        settings = {
+          "browser.startup.page" = 0;
+          "browser.cache.disk.enable" = true;
+          "browser.cache.disk.smart_size.enabled" = false;
+          "browser.cache.disk.capacity" = 2097152;        # 2 gb, in kb
+        };
+        userChrome = ''
+          #navigator-toolbox { visibility: collapse !important; }
+        '';
+      };
 
       profiles.default = {
         id=0;
         name = "edwin";
         isDefault = true;
+        settings = noDiskCache;
 
         userChrome = ''
           :root {
@@ -162,10 +174,33 @@ in
           force = true;
           default = "ddgnoai";
           engines = {
-            ddgnoai = {
-              urls = [{ template = "https://noai.duckduckgo.com/?q={searchTerms}"; }];
-              definedAliases = [ "ddg" ];
-            };
+          ddgnoai = {
+            urls = [{
+              template = "https://noai.duckduckgo.com/";
+              params = [
+                { name = "q";   value = "{searchTerms}"; }
+                { name = "kl";  value = "wt-wt"; }  # no region bias
+                { name = "kp";  value = "-1"; }     # moderate safe search
+                { name = "kz";  value = "-1"; }     # instant answers off
+                { name = "kc";  value = "-1"; }     # no auto-loaded images
+                { name = "kf";  value = "-1"; }     # favicons off
+                { name = "kav"; value = "-1"; }     # no auto-loading results
+                { name = "kn";  value = "-1"; }     # same window
+                { name = "k1";  value = "-1"; }     # ads off
+                { name = "ko";  value = "-2"; }     # header off
+
+                { name = "kaf";  value = "1"; }     # full URLs
+                { name = "kw";  value = "w"; }     # wide results
+
+                { name = "k7"; value = config.colors.bg0; }       # background
+                { name = "k8"; value = config.colors.fg1; }       # text
+                { name = "k9"; value = config.colors.b_blue; }    # links
+                { name = "kaa"; value = config.colors.muted_white; } # visited links
+                { name = "kx"; value = config.colors.b_green; }   # URL color
+              ];
+            }];
+            definedAliases = [ "ddg" ];
+          };
 
             nixpkgs = {
               urls = [ { template = "https://search.nixos.org/packages?&query={searchTerms}"; } ];
@@ -231,6 +266,25 @@ in
               ]
               ++ importedLists;
             };
+          "@unhookng".settings = {
+            hideHomeFeed = true;
+            hideSubscriptions = true;
+            hideVideoSidebar = true;
+            hideRecommended = true;
+            hideEndScreenCards = true;
+            hideShorts = true;
+            hideComments = true;
+            hideExplore = true;
+            hideMoreFromYT = true;
+            hideLiveChat = true;
+            hidePlaylist = true;
+            hideFundraiser = true;
+            hideProfilePhotos = true;   # comments are already hidden
+            hideMixes = true;
+            hideMerch = true;
+            hideEventTickets = true;
+            hideNotifications = true;
+          };
         };
        };
       };
