@@ -11,8 +11,5 @@
 
   environment.systemPackages = [ pkgs.gnome-online-accounts-gtk ];
 
-  # NixOS installs this unit but doesn't start it
-  systemd.user.services.evolution-alarm-notify.wantedBy = [
-    "graphical-session.target"
-  ];
+  # The alerts are shown by nowkey (home/services/nowkey.nix)
 }

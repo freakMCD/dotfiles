@@ -83,7 +83,20 @@ bind_cmd(mod .. " + r", "fuzzel")
 -- Special workspaces
 hl.bind(mod .. " + e", hl.dsp.workspace.toggle_special("email"))
 hl.bind(mod .. " + o", hl.dsp.workspace.toggle_special("openfile"))
-hl.bind(mod .. " + TAB", hl.dsp.workspace.toggle_special("ninja"))
+local function toggle_ninja()
+    hl.dispatch(hl.dsp.workspace.toggle_special("ninja"))
+    hl.exec_cmd("nowkey seen")
+end
+
+-- Close the game if it is open; otherwise go to what the calendar says
+hl.bind(mod .. " + TAB", function()
+    local s = hl.get_active_special_workspace()
+    if s and s.name == "special:ninja" then
+        toggle_ninja()
+    else
+        hl.exec_cmd("nowkey")
+    end
+end)
 
 hl.workspace_rule({ workspace = "special:email", gaps_in = 0, gaps_out = 100, })
 hl.workspace_rule({ workspace = "special:openfile", gaps_in = 0, gaps_out = 350, })
@@ -124,3 +137,10 @@ hl.on("workspace.created", function(ws)
     end
 end)
 
+-- Each special workspace keeps its first window; later ones go to the normal workspace
+hl.on("window.open", function(w)
+    local ws = w.workspace
+    if ws and ws.special and ws.windows > 1 and not w.floating then
+        hl.dispatch(hl.dsp.window.move({ workspace = hl.get_active_workspace(), window = w }))
+    end
+end)

@@ -2,6 +2,7 @@
 {
   imports = [
     ./hyprland-update.nix
+    ./nowkey.nix
     ./tv-renew-token.nix
     ./firefox-bookmarks-backup.nix
   ];
@@ -21,6 +22,7 @@
               padding-vertical = 8;
               padding-horizontal = 12;
               default-timeout = 15;
+              idle-timeout = 60; # keep them on screen while I'm away
               max-icon-size = 64;
 
               # Fonts

@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Open what the calendar says I should be doing now (bound to SUPER + TAB).
+
+  nowkey          act on the current event
+  nowkey -l       show today's plan without doing anything
+  nowkey sync     refresh the plan from the synced Google calendars
+  nowkey alerts   show each alert when it is due (runs as a service)
+  nowkey seen     close the current alert
+"""
+import array
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "nowkey.json"
+SYNCED = CACHE.with_name("nowkey-synced")      # touched when Google answered
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+POPUP = RUNTIME / "nowkey-popup.json"
+WORKOUT = Path.home() / "nix/scripts/helpers/workout"
+PDF_WORKSPACE = 2
+PDF_CLASS = "org.pwmt.zathura"
+
+GAME, TRAINING, STUDY, ROUTINE = "777ninja", "Training", "Estudio", "Rutina"
+REFRESH_WAIT = 15                      # seconds for the changes to arrive
+NOT_STUDY = {"Almuerzo", "Libre"}      # events in Estudio that are breaks
+EARLY = {GAME: 0, TRAINING: 10, STUDY: 5, ROUTINE: 0}   # minutes, if no alert
+STALE = 3 * 3600                       # warn after this long awake without Google
+LATE = {GAME: 10, TRAINING: 20}        # minutes the action stays after the end
+APART = 25 * 60                        # keep that warning away from the alerts
+MAX_EARLY = 30                         # alerts from hours before don't open anything
+QUIET = {"Cena"}                       # alerts with no sound
+HINTS = {("Conquest", 25): "El registro cierra a las 20:50"}   # title start, minutes
+
+
+# ---------- calendar ----------
+
+def alert_minutes(event, ical):
+    """Minutes before the start of each alert of an event."""
+    found = set()
+    alarm = event.get_first_component(ical.ComponentKind.VALARM_COMPONENT)
+    while alarm:
+        action = alarm.get_first_property(ical.PropertyKind.ACTION_PROPERTY)
+        prop = alarm.get_first_property(ical.PropertyKind.TRIGGER_PROPERTY)
+        # Google marks "no alert" with ACTION:NONE and a date in 1976
+        if prop and not (action and action.get_action() == ical.PropertyAction.NONE):
+            trigger = prop.get_trigger()
+            if trigger.get_time().is_null_time():
+                minutes = -trigger.get_duration().as_int() // 60
+                if minutes >= 0:
+                    found.add(minutes)
+        alarm = event.get_next_component(ical.ComponentKind.VALARM_COMPONENT)
+    return sorted(found, reverse=True)
+
+
+def sync():
+    import gi
+    gi.require_version("EDataServer", "1.2")
+    gi.require_version("ECal", "2.0")
+    gi.require_version("ICalGLib", "3.0")
+    from gi.repository import ECal, EDataServer, GLib, ICalGLib
+
+    registry = EDataServer.SourceRegistry.new_sync(None)
+    clients, answered = [], True
+    for source in registry.list_sources(EDataServer.SOURCE_EXTENSION_CALENDAR):
+        name = source.get_display_name()
+        if name in EARLY and registry.check_enabled(source):
+            client = ECal.Client.connect_sync(source, ECal.ClientSourceType.EVENTS, 10, None)
+            clients.append((name, client, source))
+            try:
+                client.refresh_sync(None)       # ask Google for changes
+            except GLib.Error as e:
+                answered = False
+                print(f"{name}: {e.message}", file=sys.stderr)
+    time.sleep(REFRESH_WAIT)
+
+    midnight = dt.datetime.combine(dt.date.today(), dt.time()).timestamp()
+    events = []
+    for name, client, _ in clients:
+        def add(event, start, end, *_, name=name):
+            if start.is_date():
+                return True
+            a = start.as_timet_with_zone(start.get_timezone())
+            b = end.as_timet_with_zone(end.get_timezone())
+            alerts = alert_minutes(event, ICalGLib)
+            early = max((m for m in alerts if m <= MAX_EARLY), default=EARLY[name])
+            events.append({
+                "calendar": name,
+                "title": event.get_summary() or "",
+                "notes": event.get_description() or "",
+                "alerts": alerts,
+                "open": a - 60 * early,
+                "start": a,
+                "end": b,
+            })
+            return True
+
+        client.generate_instances_sync(int(midnight), int(midnight) + 2 * 86400, None, add)
+
+    if not events:
+        sys.exit("No events found: are the calendars synced?")
+    events.sort(key=lambda e: e["start"])
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    new = CACHE.with_suffix(".new")
+    new.write_text(json.dumps(events, ensure_ascii=False))
+    new.chmod(0o600)
+    new.replace(CACHE)
+
+    # the plan is already saved: nothing below can affect it
+    while GLib.MainContext.default().iteration(False):
+        pass                                # let the state below update
+    for name, client, source in clients:
+        problem = None if client.is_online() else "offline"
+        try:                                # fails if Google wants a new sign-in
+            source.get_oauth2_access_token_sync(None)
+        except GLib.Error as e:
+            problem = e.message
+        if problem:
+            answered = False
+            print(f"{name}: {problem}", file=sys.stderr)
+    if answered:
+        SYNCED.touch()
+
+
+# ---------- what to do ----------
+
+def decide(events, now):
+    """Return (action, current event or None, next event or None)."""
+    def result(action, current):
+        return action, current, next(
+            (e for e in events if e["start"] > now and e is not current), None)
+
+    running = [e for e in events if e["start"] <= now < e["end"]]
+
+    def active(calendar):
+        late = 60 * LATE.get(calendar, 0)
+        found = [e for e in events if e["calendar"] == calendar
+                 and e["title"] not in NOT_STUDY and e["open"] <= now < e["end"] + late]
+        return max(found, key=lambda e: e["open"], default=None)
+
+    asleep = next((e for e in running if e["title"] == "Dormir"), None)
+    if asleep:
+        return result("info", asleep)
+    game = active(GAME)
+    if game:
+        return result("game", game)
+    training = active(TRAINING)
+    if training:
+        # Strength has no timed sets or videos for the workout script
+        return result("info" if "Strength" in training["title"] else "workout", training)
+    study = active(STUDY)
+    if study:
+        return result("study", study)
+    return result("info", running[-1] if running else None)
+
+
+def hypr(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+
+
+def dispatch(lua):
+    hypr("dispatch", lua)
+
+
+def popup(*args, until=None):
+    """Show a popup in place of the last one; until = when to close it."""
+    with open(POPUP, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        last = read_popup(f)
+        replace = ["-r", str(last["id"])] if last else []
+        new = subprocess.run(["notify-send", "-a", "nowkey", "-p", *replace, *args],
+                             capture_output=True, text=True).stdout.strip()
+        f.truncate(0)
+        if new.isdigit():
+            f.write(json.dumps({"id": int(new), "until": until}))
+
+
+def read_popup(f):
+    f.seek(0)
+    try:
+        return json.loads(f.read())
+    except ValueError:
+        return None
+
+
+def close_popup(now=None):
+    """Close the alert on screen; with now, only if its time is over."""
+    with open(POPUP, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        last = read_popup(f)
+        if not last or last["until"] is None or (now and now < last["until"]):
+            return
+        subprocess.run(["busctl", "--user", "call", "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                        "CloseNotification", "u", str(last["id"])], capture_output=True)
+        f.truncate(0)
+        f.write(json.dumps(last | {"until": None}))
+
+
+def notify(title, body=""):
+    popup("-t", "8000", title, body)
+
+
+def clock(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def wait(seconds):
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02} min"
+
+
+def info(current, following, now):
+    lines = []
+    if current and current["notes"]:
+        lines.append(current["notes"])
+    if following:
+        lines.append(f"Sigue: {following['title']}, {clock(following['start'])} "
+                     f"(en {wait(following['start'] - now)})")
+    notify(current["title"] if current else "Nada ahora", "\n".join(lines))
+
+
+def show(special):
+    dispatch(f'hl.dsp.workspace.toggle_special("{special}")')
+
+
+def study(current, following, now):
+    monitor = next((m for m in json.loads(hypr("-j", "monitors")) if m["focused"]), {})
+    special = (monitor.get("specialWorkspace") or {}).get("name", "")
+    if special:
+        show(special.removeprefix("special:"))
+    if not any(c["class"] == PDF_CLASS for c in json.loads(hypr("-j", "clients"))):
+        if special != "special:openfile":
+            show("openfile")                        # no PDF open: pick one
+    elif monitor.get("activeWorkspace", {}).get("id") == PDF_WORKSPACE and not special:
+        info(current, following, now)               # already there: today's topics
+    else:
+        dispatch(f"hl.dsp.focus({{ workspace = {PDF_WORKSPACE} }})")
+
+
+def workout():
+    if subprocess.run(["pgrep", "-f", "helpers/workout"], capture_output=True).returncode:
+        subprocess.Popen([str(WORKOUT)], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def load():
+    try:
+        return json.loads(CACHE.read_text())
+    except (OSError, ValueError):
+        return []
+
+
+# ---------- alerts ----------
+
+CHIMES = {                              # (frequency Hz, seconds), volume 0 to 1
+    "game": ([(660, .14), (880, .14), (1175, .32)], .5),
+    "soft": ([(520, .3)], .25),
+}
+
+
+def play(name):
+    path = RUNTIME / f"nowkey-{name}.wav"
+    if not path.exists():
+        notes, volume = CHIMES[name]
+        rate = 48000
+        data = array.array("h", [0] * 4800)
+        for freq, secs in notes:
+            n = int(rate * secs)
+            for i in range(n):
+                fade = min(1, i / 480, (n - i) / (n * .7))
+                data.append(int(32767 * volume * fade * math.sin(2 * math.pi * freq * i / rate)))
+        with wave.open(str(path), "wb") as w:
+            w.setparams((1, 2, rate, 0, "NONE", ""))
+            w.writeframes(data.tobytes())
+    subprocess.Popen(["pw-play", str(path)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def playing():
+    """Is the game already on screen?"""
+    try:
+        return any(m["specialWorkspace"]["name"] == "special:ninja"
+                   for m in json.loads(hypr("-i", "0", "-j", "monitors")))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def alert(event, minutes, now):
+    lines = []
+    if event["start"] - now >= 60:
+        lines.append(f"Empieza {clock(event['start'])} (en {wait(event['start'] - now)})")
+    lines += [text for (title, m), text in HINTS.items()
+              if event["title"].startswith(title) and m == minutes]
+    game = event["calendar"] == GAME
+    if game:
+        lines.append("Super+Tab abre el juego")
+    elif event["calendar"] == STUDY and event["title"] not in NOT_STUDY:
+        lines.append("Super+Tab abre tu PDF")
+    text = event["title"], "\n".join(lines)
+
+    if game:
+        popup("-u", "critical", "-t", "60000" if playing() else "0", *text, until=event["end"] + 60 * LATE[GAME])
+        play("game")
+    elif event["title"] in QUIET:
+        popup("-u", "low", "-t", "60000", *text, until=event["end"])
+    else:
+        popup("-u", "normal", "-t", "60000", *text, until=event["end"])
+        play("soft")
+
+
+def due(events, last, now):
+    """The alert to show now, if any: (event, minutes)."""
+    found = [(e, m) for e in events for m in e.get("alerts", [])
+             if last < e["start"] - 60 * m <= now < e["end"]]
+    # after a suspend several can be due: the game first, then the latest
+    return max(found, default=None, key=lambda x: (
+        x[0]["calendar"] == GAME, x[0]["start"] - 60 * x[1]))
+
+
+def warn_if_stale(seen, since, events, now):
+    """Warn once if Google has not answered; the clock stops while suspended."""
+    try:
+        synced = SYNCED.stat().st_mtime
+    except OSError:
+        synced = 0
+    if synced != seen or since is None:
+        return synced, time.monotonic()
+    close = any(abs(e["start"] - 60 * m - now) < APART
+                for e in events for m in e.get("alerts", []))
+    if time.monotonic() - since > STALE and not close:
+        when = time.strftime("%d/%m %H:%M", time.localtime(synced)) if synced else "nunca"
+        popup("-u", "normal", "-t", "0", "El calendario no se actualiza",
+              f"Última vez: {when}\nPrueba: nowkey sync", until=now + 86400)
+        return synced, math.inf             # don't repeat until it works again
+    return synced, since
+
+
+def alerts():
+    last = time.time()
+    synced = since = None
+    while True:
+        time.sleep(5)
+        now = time.time()
+        close_popup(now)
+        events = load()
+        synced, since = warn_if_stale(synced, since, events, now)
+        found = due(events, last, now)
+        if found:
+            alert(*found, now)
+        last = now
+
+
+# ---------- commands ----------
+
+def press():
+    close_popup()
+    now = time.time()
+    events = load()
+    if not events or events[-1]["end"] < now:
+        return notify("Calendario sin sincronizar", "SUPER + SHIFT + TAB abre el juego")
+    action, current, following = decide(events, now)
+    if action == "game":
+        show("ninja")
+    elif action == "workout":
+        workout()
+    elif action == "study":
+        study(current, following, now)
+    else:
+        info(current, following, now)
+
+
+def listing():
+    events, last = load(), None
+    midnight = dt.datetime.combine(dt.date.today(), dt.time()).timestamp()
+    for minute in range(24 * 60):
+        t = midnight + 60 * minute
+        action, current, _ = decide(events, t)
+        state = action, current["title"] if current else "-"
+        if state != last:
+            print(f"{clock(t)}  {action:8} {state[1]}")
+            last = state
+
+
+if __name__ == "__main__":
+    {(): press, ("-l",): listing, ("sync",): sync,
+     ("alerts",): alerts, ("seen",): close_popup}.get(
+        tuple(sys.argv[1:]), lambda: sys.exit(__doc__))()
