@@ -1,0 +1,61 @@
+set color_directcolor=yes
+source ~/.config/neomutt/colors
+source ~/.config/neomutt/mappings
+
+set from = "Edwin Velarde <vastagox@gmail.com>"
+set timeout = 300
+timeout-hook 'exec sync-mailbox'
+
+# paths
+set folder = "~/.local/share/email/gmail"
+set header_cache = "~/.cache/mutt/gmail/header_cache"
+set mailcap_path="~/.config/neomutt/mailcap"
+
+# mailbox settings
+set mbox_type = Maildir
+set spool_file = +INBOX
+set postponed = +[Gmail]/Drafts
+set trash= +[Gmail]/Papelera
+unset record
+
+mailboxes +INBOX
+mailboxes `find ~/.local/share/email/gmail -type d -name cur ! -path '*/Papelera/cur' ! -path '*/Borradores/cur' ! -path '*/Destacados/cur' ! -path '*/Enviados/cur' ! -path '*/Spam/cur' ! -path '*/Guardados/cur' -printf '"%h"\n' | sort | tr '\n' ' '`
+
+## Generic
+set use_threads=yes sort=reverse-last-date sort_aux=reverse-date
+set pager_stop
+set tilde
+
+# Set preffered view modes
+alternative_order text/plain text/enriched text/html
+auto_view text/html
+
+set charset = "utf-8"
+set send_charset = "utf-8"
+set smart_wrap
+set pager_index_lines = 10
+set pager_context = 3
+
+# Number | Flags | Sender | Subject | Date
+set index_format = "%3C %Z %-20.20L  %s%*  %<[d?%[%H:%M]&%<[y?%[%b %d]&%[%d/%m/%y]>>"
+
+# ── Status bar ───────────────────────────────────
+
+set status_format = " %R %D  │  %M messages%<u?  ·  %u unread>%<f?  ·  %f flagged>%<d?  ·  %d deleted>%<t?  ·  %t tagged>%<p?  ·  %p postponed>%>  %P "
+
+set status_chars = " *%A"
+
+# ── Interface ────────────────────────────────────
+
+unset help
+unset wait_key
+unset markers
+unset mark_old
+
+set sidebar_visible
+set sidebar_short_path
+set sidebar_delim_chars = "/"
+set sidebar_width = 22
+set sidebar_format = "%D%?F? [%F]?%* %?N?%N/?%S"
+set mail_check_stats
+

@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""A ninja climbs beside the PDF while I read it in zathura.
+
+Every page is a ledge, left and right of the paper in turns, so turning the
+page makes him jump over it. A page counts as read after READ_SECONDS on it.
+Each PDF keeps its own world and belt: red with 90% of its pages read, and
+black only with all of them.
+
+He only shows up when zathura is the only window of the workspace, and not
+for the PDFs I am writing: the ones in a folder called LATEX_FOLDER.
+Click on a side to change the world of that PDF.
+
+If READER_NINJA_SOUND is a file, it plays for a new belt.
+"""
+import json
+import os
+import random
+import socket
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gio, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+READ_SECONDS = 120
+LATEX_FOLDER = "pdffiles"
+WIDTH = 280         # of each side, in pixels
+PIXEL = 4           # size of each square of the drawing
+STEP = 23           # height between two pages, in squares
+JUMP = .55          # seconds
+DUST = .4           # seconds, from when he lands
+
+W = WIDTH // PIXEL
+FONT = "JetBrainsMono Nerd Font"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "reader-ninja.json"
+
+RED, OCHRE, CREAM, PATINA = "#b83246", "#aaa181", "#d5c4a1", "#5e7775"
+
+# from which percentage of the pages
+BELTS = [(0, "blanco", "#d5c4a1"), (10, "amarillo", "#d8a838"), (20, "naranja", "#cc6f2c"),
+         (35, "verde", "#6f8f4e"), (50, "azul", "#4f7fa0"), (65, "morado", "#8a5f9a"),
+         (80, "marrón", "#80552f"), (90, "rojo", "#b83246"), (100, "negro", "#0b0b0d")]
+
+STAND = """
+....KKKK....
+...KKKKKK...
+RR.KSSSSK...
+.RRKSESEK...
+...KKKKKK...
+....RRRR....
+...KKKKKK...
+..KKKKKKKK..
+..KKKKKKKK..
+..S.BBBB.S..
+....KKKKB...
+....KK.KK...
+....KK.KK...
+...KKK.KKK.."""
+LEAP = """
+............
+....KKKK...S
+RR.KKKKKK.KK
+.RRKSSSSKKK.
+RR.KSESEKK..
+...KKKKKK...
+....RRRR....
+..KKKKKK....
+.KKKKKKKK...
+KK.BBBBBKK..
+S.B.KKKKKKK.
+...KKK...KKK
+..KKK.......
+.KK........."""
+CROUCH = """
+............
+............
+............
+....KKKK....
+...KKKKKK...
+RR.KSSSSK...
+.RRKSESEK...
+...KKKKKK...
+....RRRR....
+.KKKKKKKKK..
+S.KBBBBKK.S.
+..KKKKKKKK..
+.KKK..KKKK..
+.KKK...KKK.."""
+CAT_ASLEEP = """
+.......K.K
+..KKKKKKKK
+.KKKKKKKKK
+KKKKKKKEKE
+KKKKKKKKKK"""
+CAT_AWAKE = """
+.....K..K.
+.....KKKK.
+K....KGKG.
+K....KKKK.
+K..KKKKK..
+.KKKKKKK..
+..KKKKKK..
+..K.KK.K.."""
+
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def ramp(colors, t):
+    t = min(max(t, 0), 1) * (len(colors) - 1)
+    k = min(int(t), len(colors) - 2)
+    a, b = rgb(colors[k]), rgb(colors[k + 1])
+    return tuple(x + (y - x) * (t - k) for x, y in zip(a, b))
+
+
+def rect(c, color, x, y, w, h):
+    c.set_source_rgb(*(rgb(color) if isinstance(color, str) else color))
+    c.rectangle(round(x), round(y), w, h)
+    c.fill()
+
+
+def sprite(c, art, x, y, colors, flip=False):
+    """Draw with the feet at y and the middle at x."""
+    rows = art.strip("\n").splitlines()
+    size = len(rows[0])
+    for j, row in enumerate(rows):
+        for i, char in enumerate(row):
+            if char != ".":
+                rect(c, colors[char], round(x) - size // 2 + (size - 1 - i if flip else i),
+                     round(y) - len(rows) + j, 1, 1)
+
+
+# Worlds. The wall is always at x = 0: the right side is drawn mirrored.
+# wall(c, y, n, dice): the piece of wall of ledge n, from y - 2 * STEP to y.
+# ledge(c, y, n, read, dice): where he stands, with its top at y.
+
+def castle_wall(c, y, n, dice):
+    top = y - 2 * STEP
+    rect(c, "#8d8168", 0, top, 24, 2 * STEP)
+    for x in (0, 11, 22):
+        rect(c, "#33231e", x, top, 2, 2 * STEP)
+    rect(c, "#33231e", 0, top + 27, 24, 2)
+    if dice.random() < .7:
+        lit = dice.random() < .6
+        x = dice.choice((3, 14))
+        rect(c, "#d79a45" if lit else "#241c1c", x, top + 31, 7, 10)
+        rect(c, "#33231e", x + 3, top + 31, 1, 10)
+        rect(c, "#33231e", x, top + 35, 7, 1)
+
+
+def castle_ledge(c, y, n, read, dice):
+    for k, end in enumerate((60, 57, 52, 45)):
+        rect(c, "#3e4e4d" if k % 2 else PATINA, 0, y + k, end, 1)
+    for x in range(2, 56, 4):
+        rect(c, "#2c3938", x, y + 1, 1, 2)
+    rect(c, PATINA, 59, y - 1, 3, 1)
+    rect(c, "#33231e", 0, y + 4, 40, 1)
+    lantern(c, 35, y + 5, read)
+
+
+def city_wall(c, y, n, dice):
+    top = y - 2 * STEP
+    rect(c, "#50302c", 0, top, 27, 2 * STEP)
+    for j in range(0, 2 * STEP, 4):
+        rect(c, "#41262a", 0, top + j, 27, 1)
+        for x in range((j // 4 % 2) * 4, 27, 8):
+            rect(c, "#41262a", x, top + j, 1, 4)
+    for x in (4, 15):
+        rect(c, "#241a1c", x - 1, top + 11, 9, 14)
+        rect(c, dice.choice(("#d79a45", "#8a6a3c", "#1b1b22", "#1b1b22")), x, top + 12, 7, 12)
+        rect(c, "#241a1c", x, top + 17, 7, 1)
+
+
+def city_ledge(c, y, n, read, dice):
+    kind = dice.randrange(3)
+    if kind == 0:       # awning
+        for k in range(5):
+            for x in range(0, 58 - k // 2, 6):
+                rect(c, RED if x // 6 % 2 else OCHRE, x, y + k, min(6, 58 - k // 2 - x), 1)
+        rect(c, "#6d2030", 0, y + 5, 56, 1)
+    elif kind == 1:     # fire escape
+        rect(c, "#7c6f64", 0, y, 59, 2)
+        for x in range(2, 59, 3):
+            rect(c, "#4a4441", x, y + 2, 1, 1)
+        for k in range(24):
+            rect(c, "#4a4441", 28 + k // 2, y + 3 + k, 3, 1)
+    else:               # sign
+        rect(c, "#34363d", 0, y, 60, 9)
+        rect(c, PATINA if read else "#24262c", 30, y + 2, 27, 5)
+        for x in range(32, 55, 5):
+            rect(c, CREAM if read else "#34363d", x, y + 3, 3, 1)
+            rect(c, CREAM if read else "#34363d", x + 1, y + 5, 2, 1)
+    lantern(c, 24, y + 9, read)
+
+
+def bamboo_wall(c, y, n, dice):
+    top = y - 2 * STEP
+    for x, w, light, dark in ((1, 6, "#55683e", "#3f5030"), (11, 5, "#667a48", "#4b5c36"),
+                              (20, 6, "#74864f", "#55683e")):
+        rect(c, light, x, top, w, 2 * STEP)
+        rect(c, dark, x + w - 2, top, 2, 2 * STEP)
+        for j in range(x % 5, 2 * STEP, 15):
+            rect(c, "#2f3b26", x - 1, top + j, w + 2, 1)
+
+
+def bamboo_ledge(c, y, n, read, dice):
+    rect(c, "#8a6a42", 0, y, 59, 2)
+    rect(c, "#5f472d", 0, y + 2, 59, 2)
+    for x in (9, 27, 45):
+        rect(c, "#3b2c20", x, y, 1, 4)
+    if read:            # it sprouts when I read the page
+        for x in (30, 36, 52, 56):
+            for k in range(dice.randint(4, 8)):
+                rect(c, dice.choice(("#7f9a52", "#93ab5e", "#6f8f4e")), x + k // 2, y + 4 + k, 3 - k // 4, 1)
+    lantern(c, 42, y + 4, read)
+
+
+def mountain_wall(c, y, n, dice):
+    top = y - 2 * STEP
+    edge = 27
+    for j in range(0, 2 * STEP, 3):
+        edge = min(max(edge + dice.randint(-2, 2), 22), 31)
+        rect(c, "#474a50", 0, top + j, edge, 3)
+        rect(c, "#5b5e63", edge - 4, top + j, 3, 3)
+        rect(c, "#393b41", dice.randrange(2, 16), top + j, dice.randint(3, 8), 1)
+
+
+def mountain_ledge(c, y, n, read, dice):
+    for k, end in enumerate((59, 60, 57, 52, 44, 37)):
+        rect(c, "#7a7a78" if k < 2 else "#54575c", 0, y + k, end, 1)
+    if n % 6 in (2, 3):
+        for k in range(12):     # a pine
+            rect(c, "#3f5a48" if k % 3 else "#54735a", 27 - k // 2, y - 14 + k, k // 2 * 2 + 1, 1)
+        rect(c, "#4a3426", 26, y - 2, 3, 2)
+    for x in range(0, 60, 5):
+        rect(c, "#d8d4c8", x, y, dice.randint(3, 5), 1 + (dice.random() < .4))
+    lantern(c, 40, y + 5, read)
+
+
+WORLDS = {"castillo": (castle_wall, castle_ledge), "ciudad": (city_wall, city_ledge),
+          "bambú": (bamboo_wall, bamboo_ledge), "montaña": (mountain_wall, mountain_ledge)}
+NAMES = list(WORLDS)
+
+
+def lantern(c, x, y, lit):
+    rect(c, "#1b1412", x + 2, y, 1, 2)
+    rect(c, "#1b1412", x, y + 2, 5, 1)
+    rect(c, "#e0a04a" if lit else "#3a2a28", x, y + 3, 5, 5)
+    if lit:
+        rect(c, "#f6d58a", x + 1, y + 4, 3, 3)
+    rect(c, "#1b1412", x, y + 8, 5, 1)
+
+
+def glow(c, x, y, size=17, strength=.34):
+    light = cairo.RadialGradient(x, y, 1, x, y, size)
+    for part, much in ((0, 1), (.35, .45), (.7, .12), (1, 0)):
+        light.add_color_stop_rgba(part, .95, .6, .22, strength * much)
+    c.save()
+    c.set_operator(cairo.OPERATOR_ADD)
+    c.set_source(light)
+    c.rectangle(x - size, y - size, 2 * size, 2 * size)
+    c.fill()
+    c.restore()
+
+
+def shadow(c, x, y, size):
+    c.set_source_rgba(0, 0, 0, .5)
+    c.rectangle(round(x - size / 2), round(y), round(size), 1)
+    c.fill()
+
+
+# where each world hangs its lanterns: x, and how far below the ledge
+LANTERNS = {"castillo": (37, 11), "ciudad": (26, 15), "bambú": (44, 10), "montaña": (42, 11)}
+
+
+def smooth(t):
+    return t * t * (3 - 2 * t)
+
+
+class Climb:
+    """What is drawn: the page, the jump and the camera."""
+
+    def __init__(self):
+        self.world, self.page, self.total, self.read = NAMES[0], 0, 1, set()
+        self.start, self.came_from = 0., 0
+
+    def turn_to(self, page):
+        self.came_from, self.page, self.start = self.page, page, time.monotonic()
+
+    def belt(self):
+        """Which of BELTS, and how many pages are missing for the next one."""
+        read = len([n for n in self.read if n < self.total])
+        needed = [-(-percent * self.total // 100) for percent, _, _ in BELTS]
+        k = max(k for k, pages in enumerate(needed) if pages <= read)
+        return k, needed[min(k + 1, len(BELTS) - 1)] - read
+
+    def part_of_belt(self):
+        """From 0 to 1, how near the next one is."""
+        k, missing = self.belt()
+        size = -(-BELTS[k + 1][0] * self.total // 100) - -(-BELTS[k][0] * self.total // 100)
+        return max(0, 1 - missing / max(size, 1))
+
+    def elapsed(self):
+        return time.monotonic() - self.start
+
+    def moment(self):
+        """From 0 to 1 during a jump."""
+        return min(1, self.elapsed() / JUMP)
+
+    def camera(self, height, t):
+        """The height of the world at the bottom of the screen."""
+        where = (self.came_from + (self.page - self.came_from) * smooth(t)) * STEP
+        # the ground is seen on the first page, and the sky on the last one
+        return max(-26, where - height * .42)
+
+    def draw(self, side, height):
+        t = self.moment()
+        base = self.camera(height, t)
+        altitude = (self.came_from + (self.page - self.came_from) * t) / max(1, self.total - 1)
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, W, height)
+        c = cairo.Context(surface)
+        c.set_antialias(cairo.ANTIALIAS_NONE)
+        if side:
+            c.scale(-1, 1)
+            c.translate(-W, 0)
+        self.sky(c, side, height, altitude)
+
+        def on_screen(page):
+            return round(height - (page * STEP - base))
+
+        wall, ledge = WORLDS[self.world]
+        pages = [n for n in range(side, self.total, 2) if -20 < on_screen(n) < height + 2 * STEP + 20]
+        c.push_group()
+        for n in pages:
+            wall(c, on_screen(n), n, random.Random(n * 7 + 1))
+        for n in range(side - 2, -7, -2):   # down to the ground
+            wall(c, on_screen(n), n, random.Random(n))
+        c.set_operator(cairo.OPERATOR_ATOP)     # darker than the page
+        c.set_source_rgba(.02, .01, .04, .36)
+        c.paint()
+        c.pop_group_to_source()
+        c.paint()
+        ground = on_screen(0) + 1
+        if ground < height + 40:
+            rect(c, "#1d1715", 0, ground + 2, W, 60)
+            rect(c, "#3a4a34", 0, ground, W, 2)
+        for n in pages:
+            y = on_screen(n)
+            ledge(c, y, n, n in self.read, random.Random(n * 5 + 2))
+            if n % 10 == 9 and n < self.total - 1:
+                awake = n == self.page and t == 1
+                sprite(c, CAT_AWAKE if awake else CAT_ASLEEP, 33, y,
+                       {"K": "#c08a4e", "E": "#5a3a24", "G": "#e9e3b0"})
+            if n == self.total - 1:
+                self.flag(c, y, self.page == n and t == 1)
+        x, below = LANTERNS[self.world]
+        for n in pages:
+            if n in self.read:
+                glow(c, x + .5, on_screen(n) + below)
+        self.ninja(c, side, on_screen, t)
+        self.dust(c, side, on_screen)
+        surface.flush()
+        return surface
+
+    def sky(self, c, side, height, altitude):
+        colors = ("#5a332b", "#412a30", "#292534", "#171a29", "#0c0d17")
+        for y in range(0, height, 6):
+            rect(c, ramp(colors, altitude * .75 + .3 * (1 - y / height)), 0, y, W, 6)
+        dice = random.Random(side + 5)
+        for _ in range(90):
+            x, y, when = dice.randrange(28, W), dice.randrange(height), dice.random()
+            if when < altitude * 1.1 - .15 + .25 * (1 - y / height):
+                rect(c, dice.choice(("#8f8a7a", "#cfc6ae", "#5f6070")), x, y, 1, 1)
+        if side:
+            y = round(height * (.95 - altitude * .8))
+            for k in range(-7, 8):
+                half = round((49.5 - k * k) ** .5) if k * k < 49 else 2
+                rect(c, "#d9cfae", 57 - half, y + k, 2 * half, 1)
+            for x, k in ((53, -2), (59, 2), (56, 4)):
+                rect(c, "#bdb08c", x, y + k, 2, 2)
+        for far, color, size in ((60, "#33242b", 34), (110, "#271d25", 22)):
+            bottom = height + altitude * far * 3
+            for x in range(0, W, 2):
+                up = size + size * .5 * abs(((x + side * 37 + far) / 21) % 2 - 1)
+                rect(c, color, x, bottom - up, 2, up + 1)
+        dice = random.Random(side + 40)
+        for _ in range(9):
+            y = dice.uniform(-1.2, 1) * height + altitude * height * 1.2
+            x, w = dice.randrange(20, W), dice.randint(14, 30)
+            color = ramp(("#6b443b", "#4a3a46", "#2c2f42", "#1b1f30"), altitude)
+            rect(c, color, x, y, w, 2)
+            rect(c, color, x + 4, y - 2, w - 9, 2)
+
+    def flag(self, c, y, his):
+        rect(c, OCHRE, 53, y - 25, 1, 25)
+        for k in range(8):
+            rect(c, RED if his else "#5a4a4a", 54, y - 25 + k, 12 - abs(k - 4), 1)
+
+    def dust(self, c, side, on_screen):
+        age = (self.elapsed() - .88 * JUMP) / DUST
+        if abs(self.page - self.came_from) != 1 or self.page % 2 != side or not 0 <= age < 1:
+            return
+        dice = random.Random(self.page)
+        for k in range(8):
+            if dice.random() > age * .9:
+                far = 4 + dice.uniform(3, 9) * age ** .5
+                rect(c, dice.choice(("#8d8a86", "#a9a498", "#6a6866")), 46 + (far if k % 2 else -far),
+                     on_screen(self.page) - 1 - dice.uniform(0, 5) * age, 1 + (age < .4), 1)
+
+    def ninja(self, c, side, on_screen, t):
+        colors = {"K": "#46506a", "S": "#d9ab82", "E": "#15151a", "R": RED, "B": BELTS[self.belt()[0]][2]}
+        here = 47
+        distance = self.page - self.came_from
+        if t == 1 or distance == 0:
+            if self.page % 2 == side:
+                x = here - 6 * (self.page == self.total - 1)
+                shadow(c, x, on_screen(self.page), 11)
+                sprite(c, STAND, x, on_screen(self.page), colors)
+        elif abs(distance) == 1:
+            y = on_screen(self.came_from + distance * t) - round(17 * 4 * t * (1 - t))
+            if (self.came_from if t < .5 else self.page) % 2 == side:
+                # his shadow stays on the ledge, smaller while he is higher
+                away = max(0, .38 - abs(t - .5)) / .38
+                x = here + (W + 8 - here) * away
+                size = 11 * (1 - away)
+                if x + size / 2 < 60 and size >= 1:
+                    shadow(c, x, on_screen(self.came_from if t < .5 else self.page), size)
+            if t < .12 and self.came_from % 2 == side:
+                sprite(c, CROUCH, here, on_screen(self.came_from), colors)
+            elif t < .5 and self.came_from % 2 == side:
+                sprite(c, LEAP, here + (W + 8 - here) * (t - .12) / .38, y, colors)
+            elif .5 <= t < .88 and self.page % 2 == side:
+                sprite(c, LEAP, W + 8 - (W + 8 - here) * (t - .5) / .38, y, colors, flip=True)
+            elif t >= .88 and self.page % 2 == side:
+                sprite(c, CROUCH, here, on_screen(self.page), colors, flip=True)
+        else:       # far away: he disappears in smoke
+            leaving = t < .5
+            page = self.came_from if leaving else self.page
+            if page % 2 != side:
+                return
+            y = on_screen(page)
+            if t < .15 or t > .8:
+                sprite(c, STAND, here, y, colors)
+            dice = random.Random(3)
+            grow = t * 2 if leaving else 2 - t * 2
+            for _ in range(16):
+                size = dice.randint(2, 6)
+                rect(c, dice.choice(("#8d8a86", "#b5b0a5", "#6a6866")),
+                     here + dice.uniform(-13, 9) * grow, y - 8 + dice.uniform(-9, 5) * grow, size, size)
+
+
+class Progress:
+    def __init__(self):
+        try:
+            self.books = json.loads(STATE.read_text())
+        except FileNotFoundError:
+            self.books = {}
+
+    def book(self, path):
+        if path not in self.books:
+            self.books[path] = {"world": NAMES[zlib.crc32(path.encode()) % len(NAMES)], "read": []}
+        return self.books[path]
+
+    def save(self):
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        unfinished = STATE.with_suffix(".tmp")
+        unfinished.write_text(json.dumps(self.books, ensure_ascii=False, indent=1))
+        unfinished.rename(STATE)
+
+    def completed(self):
+        return sum(len(book["read"]) >= book.get("total", 1 << 30) for book in self.books.values())
+
+
+class Hyprland:
+    def __init__(self, changed):
+        folder = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr"
+        # the newest one, in case an old session left its folder there
+        self.folder = max((s.parent for s in folder.glob("*/.socket2.sock")), key=lambda p: p.stat().st_mtime)
+        self.changed, self.waiting = changed, False
+        self.events = socket.socket(socket.AF_UNIX)
+        self.events.connect(str(self.folder / ".socket2.sock"))
+        GLib.io_add_watch(self.events.fileno(), GLib.IO_IN | GLib.IO_HUP, self.event)
+
+    def ask(self, what):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(str(self.folder / ".socket.sock"))
+            s.sendall(f"j/{what}".encode())
+            answer = b""
+            while part := s.recv(65536):
+                answer += part
+        return json.loads(answer)
+
+    def event(self, *_):
+        if not self.events.recv(65536):
+            Gtk.main_quit()
+            return False
+        if not self.waiting:
+            self.waiting = True
+            GLib.timeout_add(60, self.settle)
+        return True
+
+    def settle(self):
+        self.waiting = False
+        self.changed()
+        return False
+
+    def lonely_zathura(self):
+        """The pid of zathura if nothing else is tiled in this workspace."""
+        # by name: special workspaces have no id
+        workspace = self.ask("activeworkspace")["name"]
+        windows = [w for w in self.ask("clients") if w["workspace"]["name"] == workspace
+                   and w["mapped"] and not w["hidden"] and not w["floating"]]
+        if len(windows) == 1 and windows[0]["class"] == "org.pwmt.zathura":
+            return windows[0]["pid"]
+        return None
+
+
+class App:
+    def __init__(self):
+        self.progress, self.climb = Progress(), Climb()
+        self.path, self.pid, self.timer = None, None, 0
+        self.seconds, self.last, self.news = 0., 0., 0.
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.sides = [self.side(k) for k in (0, 1)]
+        self.hyprland = Hyprland(self.look)
+        self.look()
+
+    def side(self, k):
+        window = Gtk.Window()
+        GtkLayerShell.init_for_window(window)
+        GtkLayerShell.set_namespace(window, "reader-ninja")
+        GtkLayerShell.set_layer(window, GtkLayerShell.Layer.BOTTOM)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.RIGHT if k else GtkLayerShell.Edge.LEFT):
+            GtkLayerShell.set_anchor(window, edge, True)
+        GtkLayerShell.set_exclusive_zone(window, WIDTH)
+        area = Gtk.DrawingArea()
+        area.set_size_request(WIDTH, -1)
+        area.connect("draw", self.paint, k)
+        box = Gtk.EventBox()
+        box.connect("button-press-event", self.next_world)
+        box.add(area)
+        window.add(box)
+        box.show_all()
+        return window
+
+    def look(self):
+        pid = self.hyprland.lonely_zathura()
+        if pid == self.pid:
+            return
+        self.pid, self.path = pid, None
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        if pid:
+            self.timer = GLib.timeout_add(300, self.watch)
+            self.watch()
+        else:
+            self.show(False)
+
+    def show(self, yes):
+        for window in self.sides:
+            window.set_visible(yes)
+
+    def zathura(self, name):
+        answer = self.bus.call_sync(
+            f"org.pwmt.zathura.PID-{self.pid}", "/org/pwmt/zathura", "org.freedesktop.DBus.Properties",
+            "Get", GLib.Variant("(ss)", ("org.pwmt.zathura", name)), None,
+            Gio.DBusCallFlags.NO_AUTO_START, 250, None)
+        return answer.unpack()[0]
+
+    def watch(self):
+        try:
+            path, page, total = (self.zathura(n) for n in ("filename", "pagenumber", "numberofpages"))
+        except GLib.Error:      # still opening, or busy
+            return True
+        if not path or not total or LATEX_FOLDER in Path(path).parts:
+            self.path = None
+            self.show(False)
+            return True
+        now, climb = time.monotonic(), self.climb
+        if path != self.path:
+            self.path = path
+            climb.page, climb.start = page, 0
+            self.seconds = 0
+            self.refresh(total)
+            self.show(True)
+        elif total != climb.total:
+            self.refresh(total)
+        if page != climb.page:
+            climb.turn_to(page)
+            self.seconds = 0
+            self.sides[0].add_tick_callback(self.animate)
+        else:
+            self.seconds += min(1, now - self.last)
+        self.last = now
+        if self.seconds >= READ_SECONDS and page not in climb.read:
+            before = climb.belt()[0]
+            book = self.progress.book(path)
+            book["read"], book["total"] = sorted(n for n in climb.read | {page} if n < total), total
+            self.progress.save()
+            self.refresh(total)
+            belt = climb.belt()[0]
+            if belt > before:
+                self.news = now + 10
+                GLib.timeout_add_seconds(11, self.redraw)
+                # in a short PDF almost every page is a new belt
+                if total >= 30 or belt == len(BELTS) - 1:
+                    self.sound()
+        return True
+
+    def refresh(self, total):
+        book = self.progress.book(self.path)
+        self.climb.world, self.climb.read, self.climb.total = book["world"], set(book["read"]), total
+        self.redraw()
+
+    def sound(self):
+        file = os.environ.get("READER_NINJA_SOUND")
+        if file:
+            subprocess.Popen(["pw-play", "--volume", "0.35", file])
+
+    def redraw(self):
+        for window in self.sides:
+            window.queue_draw()
+        return False
+
+    def animate(self, *_):
+        self.redraw()
+        return self.climb.elapsed() < JUMP + DUST
+
+    def next_world(self, *_):
+        if self.path:
+            book = self.progress.book(self.path)
+            book["world"] = NAMES[(NAMES.index(book["world"]) + 1) % len(NAMES)]
+            self.progress.save()
+            self.refresh(self.climb.total)
+
+    def paint(self, area, c, side):
+        height = area.get_allocated_height()
+        surface = self.climb.draw(side, -(-height // PIXEL))
+        c.save()
+        c.scale(PIXEL, PIXEL)
+        c.set_source_surface(surface)
+        c.get_source().set_filter(cairo.FILTER_NEAREST)
+        c.paint()
+        c.restore()
+
+        # the page lies above the scene
+        dark = cairo.LinearGradient(0 if side else WIDTH, 0, 26 if side else WIDTH - 26, 0)
+        dark.add_color_stop_rgba(0, 0, 0, 0, .55)
+        dark.add_color_stop_rgba(.4, 0, 0, 0, .2)
+        dark.add_color_stop_rgba(1, 0, 0, 0, 0)
+        c.set_source(dark)
+        c.paint()
+
+        c.select_font_face(FONT, cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        climb = self.climb
+        if side:
+            read = len([n for n in climb.read if n < climb.total])
+            self.status(c, height, f"Página {climb.page + 1} de {climb.total}",
+                        f"{read} leídas", read / climb.total, PATINA)
+        else:
+            k, missing = climb.belt()
+            _, name, color = BELTS[k]
+            black = k == len(BELTS) - 1
+            if time.monotonic() < self.news:
+                left, right = f"¡Nuevo cinturón: {name}!", ""
+            elif black:
+                left, right = "Cinturón negro", f"completos: {self.progress.completed()}"
+            else:
+                left, right = f"Cinturón {name}", f"faltan {missing}"
+            part = 1 if black else climb.part_of_belt()
+            self.status(c, height, left, right, part, CREAM if black else color)
+
+    def status(self, c, height, left, right, part, color):
+        c.set_source_rgba(*rgb("#090505"), .88)
+        c.rectangle(0, height - 58, WIDTH, 58)
+        c.fill()
+        c.set_source_rgb(*rgb(CREAM))
+        c.set_font_size(13)
+        c.move_to(16, height - 32)
+        c.show_text(left)
+        c.move_to(WIDTH - 16 - c.text_extents(right).x_advance, height - 32)
+        c.set_source_rgb(*rgb(OCHRE))
+        c.show_text(right)
+        c.set_source_rgb(*rgb("#34363d"))
+        c.rectangle(16, height - 20, WIDTH - 32, 6)
+        c.fill()
+        c.set_source_rgb(*rgb(color))
+        c.rectangle(16, height - 20, (WIDTH - 32) * part, 6)
+        c.fill()
+
+
+if __name__ == "__main__":
+    # an error inside a callback must stop the program, so that systemd starts it again
+    def stop(*error):
+        sys.__excepthook__(*error)
+        os._exit(1)
+    sys.excepthook = stop
+    app = App()
+    Gtk.main()
